@@ -110,8 +110,12 @@ ssize_t queue_d2fq_en_store(struct request_queue *q, const char *page,
 		sysctl_d2fq_cls_base = 0;
 		q->d2fq_en = false;
 		printk(KERN_INFO "d2fq: current system fail to build wrr queues");
-	} else
+	} else {
 		q->d2fq_en = val;
+	}
+
+	printk(KERN_INFO "d2fq: en=%u cls_base=%u set_weight_ret=%d\n",
+		q->d2fq_en, sysctl_d2fq_cls_base, ret);
 
 	return count;
 }
@@ -123,8 +127,11 @@ void d2fq_call_set_weight(struct work_struct *work)
 	dgd = container_of(work, struct d2fq_global_data, set_work);
 
 	sysctl_d2fq_cls_base = next_cap_weight;
-	if (dgd->q->mq_ops->set_weight)
+	if (dgd->q->mq_ops->set_weight) {
 		dgd->q->mq_ops->set_weight(dgd->q->queue_hw_ctx[1], sysctl_d2fq_cls_base);
+		printk(KERN_INFO "d2fq: dynamic set_weight cls_base=%u\n",
+			sysctl_d2fq_cls_base);
+	}
 	next_cap_weight = 0;
 }
 
@@ -285,6 +292,7 @@ unsigned d2fq_ioprio_to_weight(void)
 
 	ioprio =  (unsigned)(ioc->ioprio);
 	ioprio &= 0x000F;
+    printk(KERN_INFO "d2fq: pid %d ioprio %d weight %d\n", current->pid, ioprio, 8-ioprio);
 
 	return (8-ioprio);
 }
@@ -395,10 +403,10 @@ new_dd:
 
 	atomic_inc(&dd->dgd->nr_flows);
 
-#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
+	atomic_inc(&dd->dgd->nr_flows);
+
 	printk(KERN_INFO "d2fq: (%5d)%s assign_dd: unit %u | lvt %llx",
 	dd->pid, current->comm, dd->vt_unit, atomic64_read(&dd->lvt));
-#endif
 	spin_unlock_irqrestore(&current->group_leader->d2fq_lock, flags);
 
 	return dd;
@@ -488,6 +496,13 @@ int __d2fq_start_request(struct d2fq_data *dd)
 
 	/* get global virtual time */
 	dgd = (struct d2fq_global_data*)dd->dgd;
+    
+    // Debug print to confirm request entry into scheduler (as requested by user)
+    // Ratelimit to avoid flooding console too fast
+    if (printk_ratelimit()) {
+        printk(KERN_INFO "d2fq: pid=%d entering start_request\n", current->pid);
+    }
+    
 	gvt = gh_return_min(&dd->dgd->gh);
 	lvt = atomic64_read(&dd->lvt);
 	gap = lvt - gvt;

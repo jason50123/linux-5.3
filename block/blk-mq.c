@@ -589,13 +589,12 @@ static void blk_mq_d2fq_complet_request(struct request *rq)
 	if (unlikely(!(dd=rq->d2fq)))
 		return;
 
-#if !defined(CONFIG_IOSCHED_D2FQ_MULTISQ)
+#ifndef CONFIG_IOSCHED_D2FQ_MULTISQ
 	cls = rq->d2fq_prio_cls;
 #else
-	unsigned nr_sets_per_node = ((num_possible_cpus() / num_possible_nodes()) / 3);
-	unsigned nr_q = (num_possible_cpus() / num_possible_nodes()) / nr_sets_per_node;
-	unsigned cpu_id = rq->mq_ctx->cpu;
-	cls = (cpu_id % nr_q) + 1;
+	cls = rq->d2fq_prio_cls;
+	if (cls < D2FQ_CLS_HIGH || cls >= RNG_D2FQ_CLS)
+		cls = D2FQ_CLS_MEDIUM;
 #endif
 	__d2fq_update_vt(dd, cls, rq->__data_len);
 	return;

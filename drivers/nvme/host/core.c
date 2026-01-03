@@ -1156,7 +1156,23 @@ EXPORT_SYMBOL_GPL(nvme_get_features);
 
 int nvme_set_queue_count(struct nvme_ctrl *ctrl, int *count)
 {
+#ifdef CONFIG_IOSCHED_D2FQ_MULTISQ
+	int cq_count = *count;
+	int sq_count = *count * 3;
+
+	if (cq_count > 0x10000)
+		cq_count = 0x10000;
+	if (sq_count > 0x10000)
+		sq_count = 0x10000;
+
+	u32 q_count = (sq_count - 1) | ((cq_count - 1) << 16);
+#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
+	dev_info(ctrl->device,
+		"d2fq: request io queues sq=%d cq=%d\n", sq_count, cq_count);
+#endif
+#else
 	u32 q_count = (*count - 1) | ((*count - 1) << 16);
+#endif
 	u32 result;
 	int status, nr_io_queues;
 
