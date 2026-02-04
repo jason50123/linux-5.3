@@ -28,6 +28,7 @@
 #include <linux/cpumask.h> //
 #include <linux/nodemask.h> //
 #include <linux/d2fq.h>
+#include <linux/m5ops.h>
 #endif
 
 #include "trace.h"
@@ -1025,6 +1026,7 @@ int d2fq_set_weight (struct blk_mq_hw_ctx *hctx, unsigned adj)
         u32 result;
         int status;
 	u32 l_wght, m_wght, h_wght, base;
+	char m5_msg[160];
 
 	/* device dose not support NVMe WRR */
 	if (!(ctrl->ctrl_config & NVME_CC_AMS_WRRU))
@@ -1032,8 +1034,10 @@ int d2fq_set_weight (struct blk_mq_hw_ctx *hctx, unsigned adj)
 
 	#ifdef CONFIG_IOSCHED_D2FQ_MULTISQ
 	/* device dose not support NVMe WRR */
-	if (msq_en == false)
+	if (msq_en == false) {
+		dev_info(ctrl->device, "d2fq: multisq disabled, skip set_weight\n");
 		return -EINVAL;
+	}
 	#endif
 
 	if (unlikely(adj < 3))
@@ -1057,12 +1061,16 @@ int d2fq_set_weight (struct blk_mq_hw_ctx *hctx, unsigned adj)
 
         arb |= ab << NVME_FEAT_ARB_AB_SHIFT;
 
-        status = nvme_set_features(ctrl, NVME_FEAT_ARBITRATION, arb, NULL, 0, &result);
+	status = nvme_set_features(ctrl, NVME_FEAT_ARBITRATION, arb, NULL, 0, &result);
 
-	printk(KERN_INFO "d2fq: %d/%d/%d h/m/l priority",
-		h_wght, m_wght, l_wght);
+	printk(KERN_INFO "d2fq: %d/%d/%d h/m/l priority, status: %d",
+		h_wght, m_wght, l_wght, status);
+	snprintf(m5_msg, sizeof(m5_msg),
+		"D2FQ_SET_WEIGHT adj=%u h=%u m=%u l=%u arb=0x%x status=%d\n",
+		adj, h_wght, m_wght, l_wght, arb, status);
+	m5_print(m5_msg, strlen(m5_msg));
 
-	return 0;
+	return status;
 }
 #endif
 
@@ -1116,6 +1124,25 @@ static blk_status_t nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	case D2FQ_CLS_LOW:  	nvme_submit_cmd_l(nvmeq, &cmnd, bd->last); break;
 	default: 		nvme_submit_cmd  (nvmeq, &cmnd, bd->last); break;
 	}
+#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
+	if (printk_ratelimit()) {
+		unsigned int sqid = nvmeq->qid;
+		char m5_msg[160];
+
+		if (req->d2fq_prio_cls == D2FQ_CLS_HIGH)
+			sqid += dev->max_qid;
+		else if (req->d2fq_prio_cls == D2FQ_CLS_LOW)
+			sqid += 2 * dev->max_qid;
+
+		dev_info(dev->ctrl.device,
+			"d2fq: rq tag %d cls %u -> sqid %u (cqid %u)\n",
+			req->tag, req->d2fq_prio_cls, sqid, nvmeq->qid);
+		snprintf(m5_msg, sizeof(m5_msg),
+			"D2FQ_MAP tag=%d cls=%u sqid=%u cqid=%u\n",
+			req->tag, req->d2fq_prio_cls, sqid, nvmeq->qid);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
+#endif
 #else
 	nvme_submit_cmd(nvmeq, &cmnd, bd->last);
 #endif
@@ -1377,6 +1404,13 @@ static int adapter_alloc_sq(struct nvme_dev *dev, u16 qid,
 	if ( (ctrl->ctrl_config & NVME_CC_AMS_WRRU) && nr_sets_per_node > 0) {
 		if (nvmeq->qid == 0) {
 			flags |= NVME_SQ_PRIO_URGENT;
+			{
+				char m5_msg[160];
+				snprintf(m5_msg, sizeof(m5_msg),
+					"D2FQ_ALLOC_SQ qid=0 class=ADMIN flags=0x%x\n",
+					flags);
+				m5_print(m5_msg, strlen(m5_msg));
+			}
 			goto out;
 		}
 
@@ -1393,6 +1427,15 @@ static int adapter_alloc_sq(struct nvme_dev *dev, u16 qid,
 			dev_info(ctrl->device, "d2fq: qid:%3u [%s]", qid, sq_class_to_name[sq_class]);
 		else
 			dev_info(ctrl->device, "d2fq: qid:%3u [M-dft]", qid);
+		{
+			char m5_msg[160];
+			snprintf(m5_msg, sizeof(m5_msg),
+				"D2FQ_ALLOC_SQ qid=%u class=%s flags=0x%x\n",
+				qid,
+				(sq_class < RNG_D2FQ_CLS) ? sq_class_to_name[sq_class] : "M-dft",
+				flags);
+			m5_print(m5_msg, strlen(m5_msg));
+		}
 	} else
 	#endif
 	/*
@@ -1468,6 +1511,20 @@ static int adapter_alloc_sq(struct nvme_dev *dev, u16 qid,
 	c_l.create_sq.qsize = cpu_to_le16(nvmeq->q_depth - 1);
 	c_l.create_sq.sq_flags = cpu_to_le16(flags_l);
 	c_l.create_sq.cqid = cpu_to_le16(qid);
+
+#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
+	dev_info(dev->ctrl.device,
+		"d2fq: multisq qid %u -> sqid m/h/l %u/%u/%u (cqid %u)\n",
+		qid, qid, qid + dev->max_qid, qid + 2 * dev->max_qid, qid);
+#endif
+	{
+		char m5_msg[180];
+		snprintf(m5_msg, sizeof(m5_msg),
+			"D2FQ_ALLOC_SQ_MSQ qid=%u sqid_m/h/l=%u/%u/%u cqid=%u flags_m/h/l=0x%x/0x%x/0x%x\n",
+			qid, qid, qid + dev->max_qid, qid + 2 * dev->max_qid, qid,
+			flags, flags_h, flags_l);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
 
 	if ((ret=nvme_submit_sync_cmd(dev->ctrl.admin_q, &c_h, NULL, 0)) != 0) {
 		msq_en = false;	
@@ -2587,6 +2644,13 @@ static int nvme_setup_io_queues(struct nvme_dev *dev)
 	dev->num_vecs = result;
 	result = max(result - 1, 1);
 	dev->max_qid = result + dev->io_queues[HCTX_TYPE_POLL];
+
+#ifdef CONFIG_IOSCHED_D2FQ_MULTISQ
+	msq_en = true;
+	dev_info(dev->ctrl.device,
+		"d2fq: multisq setup start, io_queues=%d max_qid=%u\n",
+		nr_io_queues, dev->max_qid);
+#endif
 
 	/*
 	 * Should investigate if there's a performance win from allocating

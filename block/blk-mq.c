@@ -589,13 +589,16 @@ static void blk_mq_d2fq_complet_request(struct request *rq)
 	if (unlikely(!(dd=rq->d2fq)))
 		return;
 
-#if !defined(CONFIG_IOSCHED_D2FQ_MULTISQ)
+#ifdef CONFIG_IOSCHED_D2FQ_MULTISQ
+	/* Use the class selected at dispatch time */
 	cls = rq->d2fq_prio_cls;
 #else
-	unsigned nr_sets_per_node = ((num_possible_cpus() / num_possible_nodes()) / 3);
-	unsigned nr_q = (num_possible_cpus() / num_possible_nodes()) / nr_sets_per_node;
-	unsigned cpu_id = rq->mq_ctx->cpu;
-	cls = (cpu_id % nr_q) + 1;
+	{
+		unsigned nr_sets_per_node = ((num_possible_cpus() / num_possible_nodes()) / 3);
+		unsigned nr_q = (num_possible_cpus() / num_possible_nodes()) / nr_sets_per_node;
+		unsigned cpu_id = rq->mq_ctx->cpu;
+		cls = (cpu_id % nr_q) + 1;
+	}
 #endif
 	__d2fq_update_vt(dd, cls, rq->__data_len);
 	return;
@@ -718,6 +721,7 @@ int blk_mq_d2fq_start_request(struct request *rq)
 		return 0;
 
 	dd = d2fq_assign_dd(dgd);
+	rq->d2fq = dd;
 	cls = __d2fq_start_request(dd);
 	rq->d2fq_prio_cls = cls;
 	return 0;

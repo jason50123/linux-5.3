@@ -13,6 +13,7 @@
 #include <linux/nvme.h>
 #include <linux/list.h>
 #include <linux/workqueue.h>
+#include <linux/m5ops.h>
 
 #include "blk-mq.h"
 #include "d2fq.h"
@@ -27,10 +28,26 @@
 unsigned int sysctl_d2fq_read_weight = 1;	/* read weight */
 unsigned int sysctl_d2fq_write_weight = 1;	/* write weight */
 
-unsigned int sysctl_d2fq_thrsh = 8192;		/* 8MB */
+/*
+ * D2FQ Threshold 參數說明：
+ * - sysctl_d2fq_thrsh: τl 的基準值（KB），weight=8 時的 threshold
+ * - 實際 τl（KB）= sysctl_d2fq_thrsh * weight / 8
+ * - 實際 threshold（virtual units）= τl * vt_unit
+ *
+ * 原本 8192 太大，導致 gap 很難跨過 threshold，幾乎全進 HIGH
+ * 改為 1024（1MB for weight=8）讓分流更快發生
+ */
+unsigned int sysctl_d2fq_thrsh = 1024;		/* 1MB (降低讓 MED/LOW 更快觸發) */
+int sysctl_d2fq_force_prio = -1;	/* -1: fixed-by-weight, >=1: force all */
 unsigned int sysctl_d2fq_cls_base = D2FQ_CLS_WGHT_MIN;		/* class base weight */
          int        next_cap_weight = 0;
-         int sysctl_d2fq_md_ratio = 70;		/* medium range ratio - auto set on neg. val */
+/*
+ * md_ratio: 控制 HIGH/MEDIUM 的分界
+ * - md_range = thrsh * (100 - md_ratio) / 100
+ * - md_ratio=50 → md_range = thrsh/2 (論文默認)
+ * - md_ratio=80 → md_range = thrsh*0.2 (讓 HIGH 區間縮小，MEDIUM 更容易觸發)
+ */
+int sysctl_d2fq_md_ratio = 80;		/* 80% → HIGH 區間縮小為 0.2*thrsh */
 
 unsigned int sysctl_d2fq_di_period = 50;	/* criteria for deceptive idlenss */
 						/* 1=0.004(sec) 25=0.1(sec) 50=0.2(sec) */
@@ -110,8 +127,16 @@ ssize_t queue_d2fq_en_store(struct request_queue *q, const char *page,
 		sysctl_d2fq_cls_base = 0;
 		q->d2fq_en = false;
 		printk(KERN_INFO "d2fq: current system fail to build wrr queues");
-	} else
+	} else {
 		q->d2fq_en = val;
+	}
+
+	{
+		char m5_msg[128];
+		snprintf(m5_msg, sizeof(m5_msg), "D2FQ_SYSFS: Enable=%u ClsBase=%u SetWeightRet=%d", 
+			q->d2fq_en, sysctl_d2fq_cls_base, ret);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
 
 	return count;
 }
@@ -277,16 +302,28 @@ unsigned d2fq_ioprio_to_weight(void)
 {
 	struct io_context *ioc = current->io_context;
 	unsigned ioprio;
+	unsigned weight;
 
 	if (!ioc) {
-		printk(KERN_ERR "d2fq: Fail to get weight\n");
-		return 0;
+		printk(KERN_ERR "d2fq: Fail to get io_context, using default weight=1\n");
+		return 1;  /* 修正：返回 1 而不是 0，避免除以 0 */
 	}
 
-	ioprio =  (unsigned)(ioc->ioprio);
+	ioprio = (unsigned)(ioc->ioprio);
 	ioprio &= 0x000F;
 
-	return (8-ioprio);
+	/* ioprio 范围是 0-7，weight = 8-ioprio = 1-8 */
+	if (ioprio >= 8) {
+		printk(KERN_WARNING "d2fq: Invalid ioprio=%u, clamping to 7\n", ioprio);
+		ioprio = 7;
+	}
+	weight = 8 - ioprio;
+
+	/* 安全检查：确保 weight 至少为 1 */
+	if (weight == 0)
+		weight = 1;
+
+	return weight;
 }
 
 void d2fq_exit_dgd(struct request_queue *q)
@@ -322,6 +359,27 @@ void d2fq_init_dgd(struct request_queue *q)
 
 	INIT_WORK(&dgd->set_work, d2fq_call_set_weight);
 
+	/* Debug: 輸出 D2FQ 參數和 threshold 計算示例 */
+	{
+		char m5_msg[400];
+		/* 計算各 weight 的 threshold（單位：virtual units） */
+		u64 thrsh_w8 = ((u64)sysctl_d2fq_thrsh * 8 / 8) * (840 / 8);  /* weight=8 */
+		u64 thrsh_w4 = ((u64)sysctl_d2fq_thrsh * 4 / 8) * (840 / 4);  /* weight=4 */
+		u64 thrsh_w1 = ((u64)sysctl_d2fq_thrsh * 1 / 8) * (840 / 1);  /* weight=1 */
+		u64 md_range = thrsh_w8 * (100 - sysctl_d2fq_md_ratio) / 100;
+
+		snprintf(m5_msg, sizeof(m5_msg),
+			"D2FQ_INIT: thrsh_KB=%u md_ratio=%d force_prio=%d "
+			"thrsh_vu[w8]=%llu thrsh_vu[w4]=%llu thrsh_vu[w1]=%llu md_range=%llu "
+			"(reach_thrsh: w8=8MB w4=4MB w1=1MB)",
+			sysctl_d2fq_thrsh, sysctl_d2fq_md_ratio, sysctl_d2fq_force_prio,
+			(unsigned long long)thrsh_w8,
+			(unsigned long long)thrsh_w4,
+			(unsigned long long)thrsh_w1,
+			(unsigned long long)md_range);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
+
 	return;
 }
 EXPORT_SYMBOL(d2fq_init_dgd);
@@ -345,29 +403,54 @@ struct d2fq_data* d2fq_assign_dd(void *dgd)
 	dd = (struct d2fq_data*)(current->d2fq);
 	if (unlikely(dd->active == false))
 	{
-		dd->active 	= true;
-		atomic_inc(&dd->dgd->nr_active_flows);
+		int nr_active;
+		dd->active = true;
+		nr_active = atomic_inc_return(&dd->dgd->nr_active_flows);
 
 		gvt = gh_return_min(&dd->dgd->gh);
 		atomic64_set(&dd->lvt, gvt);
 		atomic64_set(&dd->lvt_last, gvt);
+
+		/* Debug: flow 重新激活 */
+		{
+			char m5_msg[200];
+			snprintf(m5_msg, sizeof(m5_msg),
+				"D2FQ_FLOW: REACTIVATE pid=%d weight=%u vt_unit=%u lvt=0x%llx gvt=0x%llx nr_active=%d",
+				dd->pid, dd->weight, dd->vt_unit,
+				(unsigned long long)gvt, (unsigned long long)gvt, nr_active);
+			m5_print(m5_msg, strlen(m5_msg));
+		}
 	}
 
 	return dd;
 
 new_dd:
 	dd = kmalloc(sizeof(struct d2fq_data), GFP_KERNEL);
+	if (!dd) {
+		printk(KERN_ERR "d2fq: Failed to allocate d2fq_data\n");
+		spin_unlock_irqrestore(&current->group_leader->d2fq_lock, flags);
+		return NULL;
+	}
 
 #ifdef GRP_L
 	current->group_leader->d2fq = (void*)dd;
 #endif
 	current->d2fq = (void*)dd;
 
-	dd->dgd		= dgd;
+	dd->dgd = dgd;
 	dd->weight = d2fq_ioprio_to_weight();
+
+	/* 安全检查：確保 weight 不為 0（避免除以 0）*/
+	if (dd->weight == 0) {
+		printk(KERN_ERR "d2fq: weight is 0, forcing to 1\n");
+		dd->weight = 1;
+	}
 	dd->vt_unit = 840 / dd->weight;
-	atomic64_set(&dd->lvt, gh_return_min(&dd->dgd->gh));
-	atomic64_set(&dd->lvt_last, gh_return_min(&dd->dgd->gh));
+
+	/* 修正：只讀取一次 gvt，確保 lvt 和 lvt_last 一致 */
+	gvt = gh_return_min(&((struct d2fq_global_data*)dgd)->gh);
+	atomic64_set(&dd->lvt, gvt);
+	atomic64_set(&dd->lvt_last, gvt);
 
 #ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
 	atomic_set(&dd->cnt_h, 0);
@@ -395,9 +478,22 @@ new_dd:
 
 	atomic_inc(&dd->dgd->nr_flows);
 
+	/* Debug: 新 flow 創建 */
+	{
+		char m5_msg[256];
+		int nr_active = atomic_read(&dd->dgd->nr_active_flows);
+		int nr_flows = atomic_read(&dd->dgd->nr_flows);
+		snprintf(m5_msg, sizeof(m5_msg),
+			"D2FQ_FLOW: NEW pid=%d weight=%u vt_unit=%u lvt=0x%llx gvt=0x%llx nr_active=%d nr_flows=%d",
+			dd->pid, dd->weight, dd->vt_unit,
+			(unsigned long long)gvt, (unsigned long long)gvt,
+			nr_active, nr_flows);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
+
 #ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
-	printk(KERN_INFO "d2fq: (%5d)%s assign_dd: unit %u | lvt %llx",
-	dd->pid, current->comm, dd->vt_unit, atomic64_read(&dd->lvt));
+	printk(KERN_INFO "d2fq: (%5d)%s assign_dd: unit %u | weight %u | lvt %llx",
+	dd->pid, current->comm, dd->vt_unit, dd->weight, atomic64_read(&dd->lvt));
 #endif
 	spin_unlock_irqrestore(&current->group_leader->d2fq_lock, flags);
 
@@ -411,9 +507,31 @@ void d2fq_update_gvt(struct d2fq_data *dd)
 	struct d2fq_global_data *dgd = dd->dgd;
 	int cur_pid = dd->pid;
 	u64 lvt = atomic64_read(&dd->lvt);
+	u64 gvt_before = gh_return_min(&dgd->gh);
+	int holder_before = gh_holder_min(&dgd->gh);
 
 	/* struct, holder, value */
 	gh_update_min(&dgd->gh, cur_pid, lvt);
+
+	{
+		static u32 gvt_dbg_seq;
+		u64 gvt_after = gh_return_min(&dgd->gh);
+		int holder_after = gh_holder_min(&dgd->gh);
+
+		/* 當 gvt 變化或 holder 變化時，輸出 debug 信息 */
+		if (gvt_after != gvt_before || holder_after != holder_before) {
+			if ((gvt_dbg_seq++ & 0x1FF) == 0) {  /* 每 512 次輸出一次 */
+				char m5_msg[256];
+				snprintf(m5_msg, sizeof(m5_msg),
+					"D2FQ_GVT: pid=%d lvt=0x%llx gvt_before=0x%llx gvt_after=0x%llx holder_before=%d holder_after=%d",
+					cur_pid, (unsigned long long)lvt,
+					(unsigned long long)gvt_before,
+					(unsigned long long)gvt_after,
+					holder_before, holder_after);
+				m5_print(m5_msg, strlen(m5_msg));
+			}
+		}
+	}
 	return;
 }
 
@@ -421,8 +539,20 @@ void d2fq_update_gvt(struct d2fq_data *dd)
 void __d2fq_update_vt(struct d2fq_data *dd, unsigned cls, unsigned dlen)
 {
 	u64 tmp, lvt;
+	u64 lvt_prev = atomic64_read(&dd->lvt);
+	const char *cls_str = "UNK";
 
-	tmp = (u64)((dd->vt_unit * dlen)>>10);
+	/* 計算 lvt 增量：vt_unit * (dlen / 1024) */
+	tmp = (u64)((dd->vt_unit * dlen) >> 10);
+
+	/* 驗證：tmp 不應該為 0（除非 dlen < 1024） */
+	if (tmp == 0 && dlen >= 1024) {
+		char m5_msg[128];
+		snprintf(m5_msg, sizeof(m5_msg),
+			"D2FQ_WARN: lvt_delta=0 but dlen=%u vt_unit=%u",
+			dlen, dd->vt_unit);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
 
 	switch (cls) {
 #ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
@@ -437,9 +567,29 @@ void __d2fq_update_vt(struct d2fq_data *dd, unsigned cls, unsigned dlen)
 	default: break;
 	}
 
+	switch (cls) {
+	case D2FQ_CLS_LOW: cls_str = "LOW"; break;
+	case D2FQ_CLS_MEDIUM: cls_str = "MEDIUM"; break;
+	case D2FQ_CLS_HIGH: cls_str = "HIGH"; break;
+	default: break;
+	}
+
 	lvt = atomic64_add_return(tmp, &dd->lvt);
 	if(unlikely(lvt >= U64_MAX-U8_MAX))
 		printk(KERN_ERR "d2fq: overflow occurs on virtual time domain");
+	{
+		static u32 lvt_dbg_seq;
+		if ((lvt_dbg_seq++ & 0x3FF) == 0) {
+			char m5_msg[200];
+			snprintf(m5_msg, sizeof(m5_msg),
+				"D2FQ_DEBUG: lvt_update pid=%d cls=%s dlen=%u delta=%llu lvt_prev=0x%llx lvt_new=0x%llx",
+				dd->pid, cls_str, dlen,
+				(unsigned long long)tmp,
+				(unsigned long long)lvt_prev,
+				(unsigned long long)lvt);
+			m5_print(m5_msg, strlen(m5_msg));
+		}
+	}
 	/* Update global VT */
 	d2fq_update_gvt(dd);
 	/* no more inflight request */
@@ -484,36 +634,97 @@ int __d2fq_start_request(struct d2fq_data *dd)
 {
 	struct d2fq_global_data *dgd;
 	u64 gvt, lvt, gap;
-	unsigned int md_range;
+	u64 thrsh_local;
+	u64 md_range;
+	s64 gap_signed;
+	bool gap_clamped = false;
+	int prio_class;
+	const char *reason;
 
 	/* get global virtual time */
 	dgd = (struct d2fq_global_data*)dd->dgd;
 	gvt = gh_return_min(&dd->dgd->gh);
 	lvt = atomic64_read(&dd->lvt);
-	gap = lvt - gvt;
+	gap_signed = (s64)lvt - (s64)gvt;
+	/* If flow is behind gvt, treat gap as 0 (should not be throttled). */
+	if (gap_signed < 0) {
+		gap = 0;
+		gap_clamped = true;
+	} else
+		gap = (u64)gap_signed;
 
 	/* inflight request counter */
 	atomic_inc(&dd->ir_cnt);
-	md_range = (sysctl_d2fq_thrsh * (100 - sysctl_d2fq_md_ratio)) / 100;
+	/*
+	 * Per-weight threshold calculation:
+	 * - sysctl_d2fq_thrsh = 8192 means 8MB for weight=8 flow
+	 * - Lower weight flows get proportionally smaller thresholds
+	 * - IMPORTANT: multiply by vt_unit to convert KB to virtual units
+	 *   so that threshold and gap have the same unit
+	 */
+	{
+		u32 w = dd->weight ? dd->weight : 1;
+		u64 thrsh_in_KB = (u64)sysctl_d2fq_thrsh * w / 8;
+		if (thrsh_in_KB == 0)
+			thrsh_in_KB = 1;
+		/* Convert to virtual units (same unit as gap) */
+		thrsh_local = thrsh_in_KB * dd->vt_unit;
+	}
+	if (sysctl_d2fq_md_ratio <= 0 || sysctl_d2fq_md_ratio >= 100)
+		md_range = thrsh_local / 2;
+	else
+		md_range = (thrsh_local * (100 - sysctl_d2fq_md_ratio)) / 100;
 
-	/* if iam the only active_flow, send request to medium queue */
-	if (unlikely(atomic_read(&dgd->nr_active_flows)==1)) {
-		return D2FQ_CLS_MEDIUM;
+	if (sysctl_d2fq_force_prio >= D2FQ_CLS_HIGH &&
+	    sysctl_d2fq_force_prio <= D2FQ_CLS_LOW) {
+		prio_class = sysctl_d2fq_force_prio;
+		reason = "force_prio";
+		goto out_debug;
 	}
-	/* LOW CLASS */
-	else if (gap > (u64)sysctl_d2fq_thrsh) {
-		return D2FQ_CLS_LOW;
+
+	/* Fixed priority mapping: route by weight only (no dynamic gap logic). */
+	if (dd->weight >= 8)
+		prio_class = D2FQ_CLS_HIGH;
+	else if (dd->weight >= 4)
+		prio_class = D2FQ_CLS_MEDIUM;
+	else
+		prio_class = D2FQ_CLS_LOW;
+	reason = "fixed_by_weight";
+
+	/* 詳細 debug 印出 - 用 m5_print 輸出到 gem5 debug.txt */
+out_debug:
+	{
+		static u32 dispatch_dbg_seq;
+		static u32 dispatch_cnt_h, dispatch_cnt_m, dispatch_cnt_l;
+		int holder_pid = gh_holder_min(&dgd->gh);
+
+		/* 統計各 queue 的 dispatch 次數 */
+		switch (prio_class) {
+		case D2FQ_CLS_HIGH: dispatch_cnt_h++; break;
+		case D2FQ_CLS_MEDIUM: dispatch_cnt_m++; break;
+		case D2FQ_CLS_LOW: dispatch_cnt_l++; break;
+		}
+
+		/* 每 256 次輸出一次詳細 debug，或者當有特殊情況時 */
+		if ((dispatch_dbg_seq++ & 0xFF) == 0 || gap_clamped) {
+			char m5_msg[400];
+			snprintf(m5_msg, sizeof(m5_msg),
+				"D2FQ_DISPATCH: pid=%d w=%u vt_unit=%u gap=%llu gap_s=%lld clamp=%u "
+				"lvt=0x%llx gvt=0x%llx holder=%d thrsh=%llu md=%llu "
+				"prio=%s reason=%s [H:%u M:%u L:%u]",
+				dd->pid, dd->weight, dd->vt_unit,
+				(unsigned long long)gap, (long long)gap_signed, gap_clamped ? 1 : 0,
+				(unsigned long long)lvt, (unsigned long long)gvt, holder_pid,
+				(unsigned long long)thrsh_local, (unsigned long long)md_range,
+				(prio_class == D2FQ_CLS_HIGH) ? "HIGH" :
+				(prio_class == D2FQ_CLS_MEDIUM) ? "MEDIUM" : "LOW",
+				reason,
+				dispatch_cnt_h, dispatch_cnt_m, dispatch_cnt_l);
+			m5_print(m5_msg, strlen(m5_msg));
+		}
 	}
-	/* MEDIUM CLASS */
-	else if (gap > (u64)md_range) {
-		return D2FQ_CLS_MEDIUM;
-	}
-	/* HIGH CLASS */
-	else {
-		return D2FQ_CLS_HIGH;
-	}
-	return 0;
+
+	return prio_class;
 }
 EXPORT_SYMBOL(__d2fq_start_request);
 #endif
-
