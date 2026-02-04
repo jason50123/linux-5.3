@@ -118,7 +118,7 @@ ssize_t queue_d2fq_en_store(struct request_queue *q, const char *page,
 	if (val == 0) {
 		sysctl_d2fq_cls_base = 0;
 	} else if (val == 1) {
-		sysctl_d2fq_cls_base = 6;
+		sysctl_d2fq_cls_base = 3;
 	}
 
 	ret = q->mq_ops->set_weight(q->queue_hw_ctx[1], sysctl_d2fq_cls_base);
