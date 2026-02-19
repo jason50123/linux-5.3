@@ -28,6 +28,7 @@
 #include <linux/cpumask.h> //
 #include <linux/nodemask.h> //
 #include <linux/d2fq.h>
+#include <linux/m5ops.h>
 #endif
 
 #include "trace.h"
@@ -1025,6 +1026,7 @@ int d2fq_set_weight (struct blk_mq_hw_ctx *hctx, unsigned adj)
         u32 result;
         int status;
 	u32 l_wght, m_wght, h_wght, base;
+	char m5_msg[192];
 
 	/* device dose not support NVMe WRR */
 	if (!(ctrl->ctrl_config & NVME_CC_AMS_WRRU))
@@ -1063,6 +1065,10 @@ int d2fq_set_weight (struct blk_mq_hw_ctx *hctx, unsigned adj)
 
 	printk(KERN_INFO "d2fq: %d/%d/%d h/m/l priority, status: %d",
 		h_wght, m_wght, l_wght, status);
+	snprintf(m5_msg, sizeof(m5_msg),
+		 "D2FQ_SET_WEIGHT adj=%u h=%u m=%u l=%u arb=0x%x status=%d\n",
+		 adj, h_wght, m_wght, l_wght, arb, status);
+	m5_print(m5_msg, strlen(m5_msg));
 
 	return status;
 }
@@ -1118,20 +1124,20 @@ static blk_status_t nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	case D2FQ_CLS_LOW:  	nvme_submit_cmd_l(nvmeq, &cmnd, bd->last); break;
 	default: 		nvme_submit_cmd  (nvmeq, &cmnd, bd->last); break;
 	}
-#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
-	if (printk_ratelimit()) {
+	{
 		unsigned int sqid = nvmeq->qid;
+		char m5_msg[160];
 
 		if (req->d2fq_prio_cls == D2FQ_CLS_HIGH)
 			sqid += dev->max_qid;
 		else if (req->d2fq_prio_cls == D2FQ_CLS_LOW)
 			sqid += 2 * dev->max_qid;
 
-		dev_info(dev->ctrl.device,
-			"d2fq: rq tag %d cls %u -> sqid %u (cqid %u)\n",
-			req->tag, req->d2fq_prio_cls, sqid, nvmeq->qid);
+		snprintf(m5_msg, sizeof(m5_msg),
+			 "D2FQ_MAP tag=%d cls=%u sqid=%u cqid=%u\n",
+			 req->tag, req->d2fq_prio_cls, sqid, nvmeq->qid);
+		m5_print(m5_msg, strlen(m5_msg));
 	}
-#endif
 #else
 	nvme_submit_cmd(nvmeq, &cmnd, bd->last);
 #endif
@@ -1490,6 +1496,13 @@ static int adapter_alloc_sq(struct nvme_dev *dev, u16 qid,
 		"d2fq: multisq qid %u -> sqid m/h/l %u/%u/%u (cqid %u)\n",
 		qid, qid, qid + dev->max_qid, qid + 2 * dev->max_qid, qid);
 #endif
+	{
+		char m5_msg[192];
+		snprintf(m5_msg, sizeof(m5_msg),
+			 "D2FQ_ALLOC_SQ_MSQ qid=%u sqid_m=%u sqid_h=%u sqid_l=%u cqid=%u\n",
+			 qid, qid, qid + dev->max_qid, qid + 2 * dev->max_qid, qid);
+		m5_print(m5_msg, strlen(m5_msg));
+	}
 
 	if ((ret=nvme_submit_sync_cmd(dev->ctrl.admin_q, &c_h, NULL, 0)) != 0) {
 		msq_en = false;	

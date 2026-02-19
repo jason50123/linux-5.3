@@ -717,6 +717,11 @@ int blk_mq_d2fq_start_request(struct request *rq)
 		return 0;
 
 	dd = d2fq_assign_dd(dgd);
+	/*
+	 * Keep dd on request so completion path can update D2FQ virtual time.
+	 * Without this, blk_mq_d2fq_complet_request() returns early.
+	 */
+	rq->d2fq = dd;
 	cls = __d2fq_start_request(dd);
 	rq->d2fq_prio_cls = cls;
 	return 0;

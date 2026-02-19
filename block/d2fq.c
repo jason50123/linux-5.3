@@ -13,6 +13,7 @@
 #include <linux/nvme.h>
 #include <linux/list.h>
 #include <linux/workqueue.h>
+#include <linux/m5ops.h>
 
 #include "blk-mq.h"
 #include "d2fq.h"
@@ -27,10 +28,10 @@
 unsigned int sysctl_d2fq_read_weight = 1;	/* read weight */
 unsigned int sysctl_d2fq_write_weight = 1;	/* write weight */
 
-unsigned int sysctl_d2fq_thrsh = 8192;		/* 8MB */
+unsigned int sysctl_d2fq_thrsh = 8192;		/* 8MB (weight=8 reference) */
 unsigned int sysctl_d2fq_cls_base = D2FQ_CLS_WGHT_MIN;		/* class base weight */
          int        next_cap_weight = 0;
-         int sysctl_d2fq_md_ratio = 70;		/* medium range ratio - auto set on neg. val */
+         int sysctl_d2fq_md_ratio = 70;		/* medium range ratio (50 => tau_m=tau_l/2) */
 
 unsigned int sysctl_d2fq_di_period = 50;	/* criteria for deceptive idlenss */
 						/* 1=0.004(sec) 25=0.1(sec) 50=0.2(sec) */
@@ -101,7 +102,12 @@ ssize_t queue_d2fq_en_store(struct request_queue *q, const char *page,
 	if (val == 0) {
 		sysctl_d2fq_cls_base = 0;
 	} else if (val == 1) {
-		sysctl_d2fq_cls_base = 6;
+		/*
+		 * Do not overwrite cls_base on enable.
+		 * Keep user/sysctl configured value; only clamp invalid 0.
+		 */
+		if (sysctl_d2fq_cls_base == 0)
+			sysctl_d2fq_cls_base = D2FQ_CLS_WGHT_MIN;
 	}
 
 	ret = q->mq_ops->set_weight(q->queue_hw_ctx[1], sysctl_d2fq_cls_base);
@@ -110,12 +116,8 @@ ssize_t queue_d2fq_en_store(struct request_queue *q, const char *page,
 		sysctl_d2fq_cls_base = 0;
 		q->d2fq_en = false;
 		printk(KERN_INFO "d2fq: current system fail to build wrr queues");
-	} else {
+	} else
 		q->d2fq_en = val;
-	}
-
-	printk(KERN_INFO "d2fq: en=%u cls_base=%u set_weight_ret=%d\n",
-		q->d2fq_en, sysctl_d2fq_cls_base, ret);
 
 	return count;
 }
@@ -127,11 +129,8 @@ void d2fq_call_set_weight(struct work_struct *work)
 	dgd = container_of(work, struct d2fq_global_data, set_work);
 
 	sysctl_d2fq_cls_base = next_cap_weight;
-	if (dgd->q->mq_ops->set_weight) {
+	if (dgd->q->mq_ops->set_weight)
 		dgd->q->mq_ops->set_weight(dgd->q->queue_hw_ctx[1], sysctl_d2fq_cls_base);
-		printk(KERN_INFO "d2fq: dynamic set_weight cls_base=%u\n",
-			sysctl_d2fq_cls_base);
-	}
 	next_cap_weight = 0;
 }
 
@@ -292,7 +291,6 @@ unsigned d2fq_ioprio_to_weight(void)
 
 	ioprio =  (unsigned)(ioc->ioprio);
 	ioprio &= 0x000F;
-    printk(KERN_INFO "d2fq: pid %d ioprio %d weight %d\n", current->pid, ioprio, 8-ioprio);
 
 	return (8-ioprio);
 }
@@ -403,10 +401,10 @@ new_dd:
 
 	atomic_inc(&dd->dgd->nr_flows);
 
-	atomic_inc(&dd->dgd->nr_flows);
-
+#ifdef CONFIG_IOSCHED_D2FQ_VERBOSE
 	printk(KERN_INFO "d2fq: (%5d)%s assign_dd: unit %u | lvt %llx",
 	dd->pid, current->comm, dd->vt_unit, atomic64_read(&dd->lvt));
+#endif
 	spin_unlock_irqrestore(&current->group_leader->d2fq_lock, flags);
 
 	return dd;
@@ -428,7 +426,9 @@ void d2fq_update_gvt(struct d2fq_data *dd)
 /* backward vt progression */
 void __d2fq_update_vt(struct d2fq_data *dd, unsigned cls, unsigned dlen)
 {
-	u64 tmp, lvt;
+	u64 tmp, lvt, gvt_before, gvt_after;
+	int ir_after, m5_len;
+	char m5_msg[256];
 
 	tmp = (u64)((dd->vt_unit * dlen)>>10);
 
@@ -449,9 +449,12 @@ void __d2fq_update_vt(struct d2fq_data *dd, unsigned cls, unsigned dlen)
 	if(unlikely(lvt >= U64_MAX-U8_MAX))
 		printk(KERN_ERR "d2fq: overflow occurs on virtual time domain");
 	/* Update global VT */
+	gvt_before = gh_return_min(&dd->dgd->gh);
 	d2fq_update_gvt(dd);
+	gvt_after = gh_return_min(&dd->dgd->gh);
 	/* no more inflight request */
-	if(unlikely(atomic_dec_return(&dd->ir_cnt) < 1))
+	ir_after = atomic_dec_return(&dd->ir_cnt);
+	if(unlikely(ir_after < 1))
 		timer_reduce(&dd->di_timer,
 			jiffies + D2FQ_DI_SLICE*sysctl_d2fq_di_period);
 
@@ -459,6 +462,14 @@ void __d2fq_update_vt(struct d2fq_data *dd, unsigned cls, unsigned dlen)
 	if (sysctl_d2fq_dw_en == 1)
 		timer_reduce(&dd->dgd->timer,
 			jiffies + D2FQ_PW_SLICE*sysctl_d2fq_dw_period);
+
+	m5_len = scnprintf(m5_msg, sizeof(m5_msg),
+		"D2FQ_VT_UPDATE pid=%d cls=%u dlen=%u vt_unit=%u delta=%llu lvt=%llu gvt_before=%llu gvt_after=%llu ir_after=%d\n",
+		dd->pid, cls, dlen, dd->vt_unit, (unsigned long long)tmp,
+		(unsigned long long)lvt, (unsigned long long)gvt_before,
+		(unsigned long long)gvt_after, ir_after);
+	if (m5_len > 0)
+		m5_print(m5_msg, (uint64_t)m5_len);
 
 	return;
 }
@@ -491,44 +502,69 @@ EXPORT_SYMBOL(exit_d2fq);
 int __d2fq_start_request(struct d2fq_data *dd)
 {
 	struct d2fq_global_data *dgd;
-	u64 gvt, lvt, gap;
-	unsigned int md_range;
+	u64 gvt, lvt, gap_vt_u = 0, gap_kb = 0;
+	unsigned int md_range_kb, thrsh_kb;
+	unsigned int nr_active;
+	int md_ratio_local;
+	int cls, m5_len;
+	s64 gap_signed;
+	char m5_msg[320];
 
 	/* get global virtual time */
 	dgd = (struct d2fq_global_data*)dd->dgd;
-    
-    // Debug print to confirm request entry into scheduler (as requested by user)
-    // Ratelimit to avoid flooding console too fast
-    if (printk_ratelimit()) {
-        printk(KERN_INFO "d2fq: pid=%d entering start_request\n", current->pid);
-    }
-    
 	gvt = gh_return_min(&dd->dgd->gh);
 	lvt = atomic64_read(&dd->lvt);
-	gap = lvt - gvt;
+	gap_signed = (s64)lvt - (s64)gvt;
+	if (gap_signed > 0) {
+		gap_vt_u = (u64)gap_signed;
+		gap_kb = gap_vt_u / dd->vt_unit;
+	}
 
 	/* inflight request counter */
 	atomic_inc(&dd->ir_cnt);
-	md_range = (sysctl_d2fq_thrsh * (100 - sysctl_d2fq_md_ratio)) / 100;
+
+	/*
+	 * Paper-level intent:
+	 * - sysctl_d2fq_thrsh is a KB threshold for weight=8 flow.
+	 * - For weight w, tau_l(KB) = thrsh * w / 8.
+	 * We therefore compare in KB domain by converting gap(vt)->KB.
+	 */
+	thrsh_kb = (sysctl_d2fq_thrsh * dd->weight) / 8;
+	if (unlikely(thrsh_kb == 0))
+		thrsh_kb = 1;
+
+	md_ratio_local = sysctl_d2fq_md_ratio;
+	if (md_ratio_local < 0)
+		md_ratio_local = 50;
+	if (md_ratio_local > 100)
+		md_ratio_local = 100;
+	md_range_kb = (thrsh_kb * (100 - md_ratio_local)) / 100;
+	nr_active = atomic_read(&dgd->nr_active_flows);
 
 	/* if iam the only active_flow, send request to medium queue */
-	if (unlikely(atomic_read(&dgd->nr_active_flows)==1)) {
-		return D2FQ_CLS_MEDIUM;
-	}
+	if (unlikely(nr_active == 1))
+		cls = D2FQ_CLS_MEDIUM;
 	/* LOW CLASS */
-	else if (gap > (u64)sysctl_d2fq_thrsh) {
-		return D2FQ_CLS_LOW;
-	}
+	else if (gap_kb > (u64)thrsh_kb)
+		cls = D2FQ_CLS_LOW;
 	/* MEDIUM CLASS */
-	else if (gap > (u64)md_range) {
-		return D2FQ_CLS_MEDIUM;
-	}
+	else if (gap_kb > (u64)md_range_kb)
+		cls = D2FQ_CLS_MEDIUM;
 	/* HIGH CLASS */
-	else {
-		return D2FQ_CLS_HIGH;
-	}
-	return 0;
+	else
+		cls = D2FQ_CLS_HIGH;
+
+	m5_len = scnprintf(m5_msg, sizeof(m5_msg),
+		"D2FQ_DISPATCH pid=%d weight=%u active=%u cls=%d lvt=%llu gvt=%llu gap_signed=%lld gap_vt=%llu gap_kb=%llu md_range_kb=%u thrsh_kb=%u thrsh=%u md_ratio=%d ir=%d\n",
+		dd->pid, dd->weight, nr_active, cls, (unsigned long long)lvt,
+		(unsigned long long)gvt, (long long)gap_signed,
+		(unsigned long long)gap_vt_u, (unsigned long long)gap_kb,
+		md_range_kb, thrsh_kb, sysctl_d2fq_thrsh, md_ratio_local,
+		atomic_read(&dd->ir_cnt));
+	if (m5_len > 0)
+		m5_print(m5_msg, (uint64_t)m5_len);
+
+	return cls;
 }
 EXPORT_SYMBOL(__d2fq_start_request);
 #endif
-
