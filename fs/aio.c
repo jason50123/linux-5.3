@@ -1468,6 +1468,8 @@ static int aio_prep_rw(struct kiocb *req, const struct iocb *iocb)
 		req->ki_ioprio = iocb->aio_reqprio;
 	} else
 		req->ki_ioprio = get_current_ioprio();
+	req->ki_uid = current_uid();
+	req->ki_pid = task_tgid_nr(current);
 
 	ret = kiocb_set_rw_flags(req, iocb->aio_rw_flags);
 	if (unlikely(ret))

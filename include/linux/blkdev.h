@@ -230,6 +230,7 @@ struct request {
 
 	unsigned short write_hint;
 	unsigned short ioprio;
+	kuid_t rq_uid;
 
 	unsigned int extra_len;	/* length of alignment and padding */
 

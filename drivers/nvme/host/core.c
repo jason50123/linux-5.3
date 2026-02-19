@@ -15,6 +15,7 @@
 #include <linux/list_sort.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <linux/uidgid.h>
 #include <linux/pr.h>
 #include <linux/ptrace.h>
 #include <linux/nvme_ioctl.h>
@@ -681,6 +682,14 @@ static inline blk_status_t nvme_setup_rw(struct nvme_ns *ns,
 
 	cmnd->rw.control = cpu_to_le16(control);
 	cmnd->rw.dsmgmt = cpu_to_le32(dsmgmt);
+
+	if (req->bio) {
+		u32 uid32 = from_kuid(&init_user_ns, req->rq_uid);
+		u32 prio32 = req->ioprio;
+		u64 combined = ((u64)uid32 << 32) | prio32;
+
+		cmnd->rw.rsvd2 = cpu_to_le64(combined);
+	}
 	return 0;
 }
 

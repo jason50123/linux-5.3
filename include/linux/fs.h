@@ -30,6 +30,7 @@
 #include <linux/shrinker.h>
 #include <linux/migrate_mode.h>
 #include <linux/uidgid.h>
+#include <linux/cred.h>
 #include <linux/lockdep.h>
 #include <linux/percpu-rwsem.h>
 #include <linux/workqueue.h>
@@ -325,6 +326,8 @@ struct kiocb {
 	int			ki_flags;
 	u16			ki_hint;
 	u16			ki_ioprio; /* See linux/ioprio.h */
+	kuid_t			ki_uid;
+	pid_t			ki_pid;
 	unsigned int		ki_cookie; /* for ->iopoll */
 
 	randomized_struct_fields_end
@@ -2054,6 +2057,8 @@ static inline void init_sync_kiocb(struct kiocb *kiocb, struct file *filp)
 		.ki_flags = iocb_flags(filp),
 		.ki_hint = ki_hint_validate(file_write_hint(filp)),
 		.ki_ioprio = get_current_ioprio(),
+		.ki_uid = current_uid(),
+		.ki_pid = task_tgid_nr(current),
 	};
 }
 

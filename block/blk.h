@@ -113,6 +113,7 @@ static inline void blk_rq_bio_prep(struct request *rq, struct bio *bio,
 	rq->__data_len = bio->bi_iter.bi_size;
 	rq->bio = rq->biotail = bio;
 	rq->ioprio = bio_prio(bio);
+	rq->rq_uid = bio->bi_uid;
 
 	if (bio->bi_disk)
 		rq->rq_disk = bio->bi_disk;

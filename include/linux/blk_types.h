@@ -7,6 +7,7 @@
 #define __LINUX_BLK_TYPES_H
 
 #include <linux/types.h>
+#include <linux/uidgid.h>
 #include <linux/bvec.h>
 #include <linux/ktime.h>
 
@@ -151,6 +152,7 @@ struct bio {
 	unsigned short		bi_flags;	/* status, etc and bvec pool number */
 	unsigned short		bi_ioprio;
 	unsigned short		bi_write_hint;
+	kuid_t			bi_uid;
 	blk_status_t		bi_status;
 	u8			bi_partno;
 

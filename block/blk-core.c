@@ -606,6 +606,9 @@ bool bio_attempt_back_merge(struct request *req, struct bio *bio,
 {
 	const int ff = bio->bi_opf & REQ_FAILFAST_MASK;
 
+	if (!uid_eq(req->rq_uid, bio->bi_uid))
+		return false;
+
 	if (!ll_back_merge_fn(req, bio, nr_segs))
 		return false;
 
@@ -626,6 +629,9 @@ bool bio_attempt_front_merge(struct request *req, struct bio *bio,
 		unsigned int nr_segs)
 {
 	const int ff = bio->bi_opf & REQ_FAILFAST_MASK;
+
+	if (!uid_eq(req->rq_uid, bio->bi_uid))
+		return false;
 
 	if (!ll_front_merge_fn(req, bio, nr_segs))
 		return false;
@@ -1562,6 +1568,7 @@ static void __blk_rq_prep_clone(struct request *dst, struct request *src)
 	}
 	dst->nr_phys_segments = src->nr_phys_segments;
 	dst->ioprio = src->ioprio;
+	dst->rq_uid = src->rq_uid;
 	dst->extra_len = src->extra_len;
 }
 
